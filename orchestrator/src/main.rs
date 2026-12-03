@@ -1,16 +1,25 @@
 pub mod api;
+pub mod session;
 pub mod worker;
 
-use api::WorkerPoolService;
 use restate_sdk::prelude::*;
+use session::{Session, SessionIndex, SessionIndexService, SessionService};
+use std::time::Duration;
 use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let restate_handle = tokio::spawn(async {
+    // How long a session lives before it is expired
+    let ttl = std::env::var("SESSION_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(Duration::from_secs(60), Duration::from_secs);
+
+    let restate_handle = tokio::spawn(async move {
         HttpServer::new(
             Endpoint::builder()
-                .bind(api::Pool::default().serve())
+                .bind(SessionService::new(ttl).serve())
+                .bind(SessionIndexService.serve())
                 .build(),
         )
         .listen_and_serve("127.0.0.1:4000".parse().unwrap())
