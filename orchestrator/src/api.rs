@@ -1,27 +1,41 @@
+//! Thin HTTP layer: every route forwards to a Restate handler and passes the
+//! status code and body straight back.
+
+use axum::extract::{Path, State};
+use axum::http::{StatusCode, header::CONTENT_TYPE};
+use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use axum::{extract::Path, extract::State, http::StatusCode};
 use reqwest::Client;
-use schemars::JsonSchema;
-use serde::Deserialize;
-use serde::Serialize;
 use utoipa::OpenApi;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use utoipa_scalar::Scalar;
 use utoipa_scalar::Servable;
 
-use crate::session::{CreateSessionResponse, Data, INDEX_KEY};
+use crate::session::{CreateSessionResponse, Data, INDEX_KEY, SessionStatusResponse};
 
 #[derive(OpenApi)]
-#[openapi(paths(health, status, get_session, post_session, delete_session))]
+#[openapi(paths(
+    health,
+    status,
+    get_session,
+    get_all_sessions,
+    post_session,
+    delete_session
+))]
 pub struct ApiDoc;
 
-#[derive(Default, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone)]
 pub struct AppState {
     pub restate_base_url: String,
+    /// One client for all requests, so connections to Restate are reused
+    pub http: Client,
 }
 
 pub fn router(restate_base_url: String) -> Router {
-    let state = AppState { restate_base_url };
+    let state = AppState {
+        restate_base_url,
+        http: Client::new(),
+    };
     let (router, api) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(health))
         .routes(routes!(status))
@@ -32,6 +46,43 @@ pub fn router(restate_base_url: String) -> Router {
     router.merge(Scalar::with_url("/", api))
 }
 
+/// Calls `{service}/{key}/{handler}` on the Restate ingress and relays the
+/// answer. Errors raised by a handler keep their status code (e.g. 404).
+async fn forward(
+    state: &AppState,
+    service: &str,
+    key: &str,
+    handler: &str,
+    input: Option<&str>,
+) -> Response {
+    let url = format!("{}/{service}/{key}/{handler}", state.restate_base_url);
+    let mut request = state.http.post(url);
+    if let Some(input) = input {
+        request = request.json(input);
+    }
+
+    let upstream = match request.send().await {
+        Ok(upstream) => upstream,
+        Err(e) => return bad_gateway(format!("Failed to reach Restate: {e}")),
+    };
+    let status = upstream.status();
+    let content_type = upstream.headers().get(CONTENT_TYPE).cloned();
+    let body = match upstream.bytes().await {
+        Ok(body) => body,
+        Err(e) => return bad_gateway(format!("Failed to read Restate response: {e}")),
+    };
+
+    let mut response = (status, body).into_response();
+    if let Some(content_type) = content_type {
+        response.headers_mut().insert(CONTENT_TYPE, content_type);
+    }
+    response
+}
+
+fn bad_gateway(message: String) -> Response {
+    (StatusCode::BAD_GATEWAY, message).into_response()
+}
+
 #[utoipa::path(
     get,
     path = "/health/{id}",
@@ -39,33 +90,13 @@ pub fn router(restate_base_url: String) -> Router {
         ("id" = String, Path, description = "session id")
     ),
     responses(
-        (status = 200, description = "health check status", body = String),
-        (status = 500, description = "Internal server error", body = String)
+        (status = 200, description = "worker of the session is healthy", body = String),
+        (status = 404, description = "session not found", body = String),
+        (status = 502, description = "worker is not healthy", body = String)
     )
 )]
-async fn health(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<String, (StatusCode, String)> {
-    let client = Client::new();
-
-    let url = format!("{}/Session/{}/health_check", state.restate_base_url, id);
-
-    let response = client.post(url).send().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to send health request: {e}"),
-        )
-    })?;
-
-    let body = response.text().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to read health response body: {e}"),
-        )
-    })?;
-
-    Ok(body)
+async fn health(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    forward(&state, "Session", &id, "health_check", None).await
 }
 
 #[utoipa::path(
@@ -75,31 +106,13 @@ async fn health(
         ("id" = String, Path, description = "session id")
     ),
     responses(
-        (status = 200, description = "Status check of worker", body = String),
-        (status = 500, description = "Internal server error", body = String)
+        (status = 200, description = "status of the session's worker", body = SessionStatusResponse),
+        (status = 404, description = "session not found", body = String),
+        (status = 502, description = "worker did not report a status", body = String)
     )
 )]
-async fn status(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<String, (StatusCode, String)> {
-    let client = Client::new();
-
-    let url = format!("{}/Session/{}/status_check", state.restate_base_url, id);
-
-    let response = client.post(url).send().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to send status request: {e}"),
-        )
-    })?;
-
-    response.text().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to read status response: {e}"),
-        )
-    })
+async fn status(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    forward(&state, "Session", &id, "status_check", None).await
 }
 
 #[utoipa::path(
@@ -109,116 +122,38 @@ async fn status(
         ("id" = String, Path, description = "session id")
     ),
     responses(
-        (status = 200, description = "session details", body = String),
-        (status = 500, description = "Internal server error", body = String),
-        (status = 404, description = "Not Found", body = String)
+        (status = 200, description = "session details", body = CreateSessionResponse),
+        (status = 404, description = "session not found", body = String)
     )
 )]
-pub async fn get_session(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<String, (StatusCode, String)> {
-    let client = Client::new();
-
-    let url = format!("{}/Session/{}/get", state.restate_base_url, id);
-
-    let response = client.post(url).send().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to send get_session request: {e}"),
-        )
-    })?;
-
-    let status = response.status();
-    let body = response.text().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to read get_session response: {e}"),
-        )
-    })?;
-
-    if status.is_success() {
-        Ok(body)
-    } else {
-        Err((status, body))
-    }
+pub async fn get_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    forward(&state, "Session", &id, "get", None).await
 }
 
 #[utoipa::path(
     get,
     path = "/get_all_sessions",
     responses(
-        (status = 200, description = "session details", body = String),
-        (status = 500, description = "Internal server error", body = String),
-        (status = 404, description = "Not Found", body = String)
+        (status = 200, description = "all live sessions", body = Vec<CreateSessionResponse>)
     )
 )]
-pub async fn get_all_sessions(
-    State(state): State<AppState>,
-) -> Result<String, (StatusCode, String)> {
-    let client = Client::new();
-
-    let url = format!("{}/SessionIndex/{}/list", state.restate_base_url, INDEX_KEY);
-
-    let response = client.post(url).send().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to send get_session request: {e}"),
-        )
-    })?;
-
-    response.text().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to read get_session response: {e}"),
-        )
-    })
+pub async fn get_all_sessions(State(state): State<AppState>) -> Response {
+    forward(&state, "SessionIndex", INDEX_KEY, "list", None).await
 }
 
 #[utoipa::path(
     post,
     path = "/session",
+    request_body = Data,
     responses(
-        (status = 200, description = "session created", body = String),
-        (status = 500, description = "Internal server error", body = String)
+        (status = 200, description = "session created", body = CreateSessionResponse),
+        (status = 503, description = "no worker could be started", body = String)
     )
 )]
-pub async fn post_session(
-    State(state): State<AppState>,
-    Json(payload): Json<Data>,
-) -> Result<Json<CreateSessionResponse>, (StatusCode, String)> {
-    let client = Client::new();
-
+pub async fn post_session(State(state): State<AppState>, Json(payload): Json<Data>) -> Response {
     // The session id doubles as the virtual object key, so it is chosen here
-    let id = uuid::Uuid::new_v4();
-    let url = format!("{}/Session/{}/create", state.restate_base_url, id);
-
-    let response = client
-        .post(url)
-        .json(&payload.user)
-        .send()
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to spawn session: {e}"),
-            )
-        })?;
-    let raw = response.text().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to read spawn response: {e}"),
-        )
-    })?;
-
-    let session: CreateSessionResponse = serde_json::from_str(&raw).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Invalid session JSON: {e}"),
-        )
-    })?;
-
-    Ok(Json(session))
+    let id = uuid::Uuid::new_v4().to_string();
+    forward(&state, "Session", &id, "create", Some(&payload.user)).await
 }
 
 #[utoipa::path(
@@ -228,36 +163,10 @@ pub async fn post_session(
         ("id" = String, Path, description = "session id")
     ),
     responses(
-        (status = 200, description = "session deleted", body = String),
-        (status = 500, description = "Internal server error", body = String)
+        (status = 200, description = "session deleted"),
+        (status = 404, description = "session not found", body = String)
     )
 )]
-pub async fn delete_session(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<String, (StatusCode, String)> {
-    let client = Client::new();
-
-    let url = format!("{}/Session/{}/delete", state.restate_base_url, id);
-
-    let response = client.post(url).send().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to delete session: {e}"),
-        )
-    })?;
-
-    let status = response.status();
-    let body = response.text().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to read delete response: {e}"),
-        )
-    })?;
-
-    if status.is_success() {
-        Ok(body)
-    } else {
-        Err((status, body))
-    }
+pub async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    forward(&state, "Session", &id, "delete", None).await
 }

@@ -43,10 +43,6 @@ func (t *LoggingTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 type CreateSessionResponse struct {
 	ID string `json:"id"`
 }
-type ErrorResponse struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}
 type Runner struct {
 	baseURL string
 	client  *http.Client
@@ -90,19 +86,10 @@ func (r *Runner) getSession(id string) error {
 	}
 	defer resp.Body.Close()
 
+	// The orchestrator reports a missing session with a real 404
 	if resp.StatusCode == http.StatusNotFound {
 		return fmt.Errorf("session not found (404)")
 	}
-
-	// Read the body to check for error response (fallback)
-	bodyBytes, _ := io.ReadAll(resp.Body)
-	var errResp ErrorResponse
-	if err := json.Unmarshal(bodyBytes, &errResp); err == nil {
-		if errResp.Code == 500 && (errResp.Message == "Error fetching session_worker from worker_list" || errResp.Message == "Error fetching session from session_list") {
-			return fmt.Errorf("session not found (404)")
-		}
-	}
-
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
