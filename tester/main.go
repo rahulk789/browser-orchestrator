@@ -90,14 +90,15 @@ func (r *Runner) getSession(id string) error {
 	}
 	defer resp.Body.Close()
 
-	// Read the body to check for error response
-	bodyBytes, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode == http.StatusNotFound {
+		return fmt.Errorf("session not found (404)")
+	}
 
-	// Check if the response contains an error in the JSON body
+	// Read the body to check for error response (fallback)
+	bodyBytes, _ := io.ReadAll(resp.Body)
 	var errResp ErrorResponse
 	if err := json.Unmarshal(bodyBytes, &errResp); err == nil {
-		if errResp.Code == 500 && errResp.Message == "Error fetching session_worker from worker_list" {
-			// Treat this as a 404 - session not found
+		if errResp.Code == 500 && (errResp.Message == "Error fetching session_worker from worker_list" || errResp.Message == "Error fetching session from session_list") {
 			return fmt.Errorf("session not found (404)")
 		}
 	}

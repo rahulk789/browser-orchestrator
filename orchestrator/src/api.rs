@@ -1,4 +1,4 @@
-use axum::{Json, Router, response::IntoResponse};
+use axum::{Json, Router};
 use axum::{extract::Path, extract::State, http::StatusCode};
 use reqwest::Client;
 use restate_sdk::prelude::*;
@@ -6,8 +6,9 @@ use restate_sdk::serde::Json as RestateJson;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::net::TcpListener;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use utoipa::{OpenApi, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -34,39 +35,65 @@ pub fn router(restate_base_url: String) -> Router {
         .split_for_parts();
     router.merge(Scalar::with_url("/", api))
 }
+
 #[derive(Default, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct Session {
     id: String,
     available: bool,
     worker_id: String,
     user: String,
+    #[serde(default)]
+    created_at: i64,
 }
+
 #[derive(Default, Clone, Deserialize, Serialize)]
 pub struct Worker {
     id: String,
     port: Option<u16>,
     available: bool,
 }
+
+#[derive(Serialize, Deserialize)]
+struct HealthCheckResult {
+    worker_id: String,
+    is_healthy: bool,
+    port: u16,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 pub struct Pool {
     session_list: Vec<Session>,
     worker_list: Vec<Worker>,
+    #[serde(default)]
+    polling_started: bool,
 }
+
+impl Pool {
+    fn update_availabilities(&mut self) {
+        for w in &mut self.worker_list {
+            w.available = !self.session_list.iter().any(|s| s.worker_id == w.id);
+        }
+    }
+}
+
 #[derive(Default, Clone, Deserialize, Serialize, JsonSchema, ToSchema)]
 pub struct CreateSessionResponse {
     id: String,
     created_at: i64,
     data: Data,
 }
+
 #[derive(Default, Clone, Deserialize, Serialize, JsonSchema, ToSchema)]
 pub struct SessionStatusResponse {
     session_id: String,
     available: bool,
 }
+
 #[derive(Default, Clone, Deserialize, Serialize, JsonSchema, ToSchema)]
 pub struct Data {
     pub user: String,
 }
+
 // Restate service definition
 #[restate_sdk::object]
 pub trait WorkerPoolService {
@@ -84,6 +111,7 @@ pub trait WorkerPoolService {
     async fn get_all_sessions() -> Result<RestateJson<Vec<CreateSessionResponse>>, HandlerError>;
     async fn delete_session(session_id: String) -> Result<String, HandlerError>;
 }
+
 // Restate service implementation
 impl WorkerPoolService for Pool {
     // Helps with inducing TTL based session timeouts
@@ -101,7 +129,7 @@ impl WorkerPoolService for Pool {
         let mut remaining_sessions = Vec::new();
 
         for session in pool.session_list.into_iter() {
-            let age = now - 234;
+            let age = now - session.created_at;
 
             if age < 60 {
                 remaining_sessions.push(session);
@@ -121,63 +149,101 @@ impl WorkerPoolService for Pool {
                     ctx.run(move || async move {
                         let client = Client::new();
                         let _ = client
-                            .delete(format!("http://localhost:{}/sessions/{}", port, session_id))
+                            .delete(format!(
+                                "http://localhost:{}/sessions/{}",
+                                port, session_id
+                            ))
                             .send()
                             .await;
                         Ok(())
                     })
                     .await?;
                 }
-
-                worker.available = true;
             }
         }
 
         pool.session_list = remaining_sessions;
+        pool.update_availabilities();
 
         ctx.set("pool_state", serde_json::to_vec(&pool)?);
 
+        // Schedule next poll
+        ctx.object_client::<WorkerPoolServiceClient>(ctx.key())
+            .poll_stale_sessions()
+            .send_after(Duration::from_secs(10));
+
         Ok(())
     }
+
     async fn poll_stale_workers(&self, ctx: ObjectContext<'_>) -> Result<(), HandlerError> {
         let mut pool: Pool = match ctx.get::<Vec<u8>>("pool_state").await? {
             Some(bytes) => serde_json::from_slice(&bytes)?,
             None => return Ok(()),
         };
 
-        let mut healthy_workers = Vec::new();
+        // Collect all futures first (don't await yet)
+        let mut health_checks = Vec::new();
 
-        for mut worker in pool.worker_list.into_iter() {
-            let client = Client::new();
-            let health_status: String = ctx
-                .run(move || async move {
+        for worker in pool.worker_list.iter() {
+            let port = worker.port.unwrap_or_default();
+            let worker_id = worker.id.clone();
+
+            // Create future but don't await
+            let check = ctx.run(move || async move {
+                let make_check = async {
+                    let client = Client::builder()
+                        .timeout(std::time::Duration::from_secs(2))
+                        .build()
+                        .ok()?;
+
                     let response = client
-                        .get(format!(
-                            "http://localhost:{}/health",
-                            worker.port.unwrap_or_default().to_string()
-                        ))
+                        .get(format!("http://localhost:{}/health", port))
                         .send()
                         .await
-                        .map_err(|e| {
-                            TerminalError::new(format!("Failed to send health request: {}", e))
-                        })?;
+                        .ok()?;
 
-                    let body = response.text().await.map_err(|e| {
-                        TerminalError::new(format!("Failed to read health response body: {}", e))
-                    })?;
+                    let body = response.text().await.ok()?;
+                    Some(HealthCheckResult {
+                        worker_id,
+                        is_healthy: body == "ok",
+                        port,
+                    })
+                };
+                Ok(RestateJson(make_check.await))
+            });
 
-                    Ok(body)
-                })
-                .await?;
-            if health_status == "ok".to_string() {
-                worker.available = true;
-                healthy_workers.push(worker);
+            health_checks.push(check);
+        }
+
+        // Execute all health checks in parallel
+        let results = futures::future::join_all(health_checks).await;
+
+        // Process results
+        let mut healthy_worker_ids = HashSet::new();
+        for res in results {
+            if let Ok(RestateJson(Some(hc_res))) = res {
+                if hc_res.is_healthy {
+                    healthy_worker_ids.insert(hc_res.worker_id);
+                }
             }
         }
 
-        pool.worker_list = healthy_workers;
+        // Retain only healthy workers
+        pool.worker_list.retain(|w| healthy_worker_ids.contains(&w.id));
+
+        // Retain only sessions that belong to healthy workers
+        pool.session_list.retain(|s| healthy_worker_ids.contains(&s.worker_id));
+
+        // Update worker availabilities
+        pool.update_availabilities();
 
         ctx.set("pool_state", serde_json::to_vec(&pool)?);
+
+        // Schedule next poll
+        ctx.object_client::<WorkerPoolServiceClient>(ctx.key())
+            .poll_stale_workers()
+            .send_after(Duration::from_secs(60));
+
         Ok(())
     }
 
@@ -232,6 +298,7 @@ impl WorkerPoolService for Pool {
 
         Ok(health_status)
     }
+
     async fn status_check(
         &self,
         ctx: ObjectContext<'_>,
@@ -285,42 +352,66 @@ impl WorkerPoolService for Pool {
 
         Ok(RestateJson(parsed))
     }
+
     async fn spawn_worker(
         &self,
         mut ctx: ObjectContext<'_>,
         user: String,
     ) -> Result<RestateJson<CreateSessionResponse>, HandlerError> {
-        let ready_port = get_port();
-        ctx.run(|| async {
-            Command::new("steel-browser")
-                .env("PORT", ready_port.unwrap_or_default().to_string())
-                .spawn()
-                .map(|_| ())
-                .map_err(|e| {
-                    TerminalError::new(format!("Error starting steel-browser: {}", e)).into()
-                })
-        })
-        .await?;
-
-        // Give it a moment to start
-        ctx.sleep(std::time::Duration::from_millis(500)).await?;
-        let worker_id = ctx.rand_uuid().to_string();
-
-        let worker = Worker {
-            id: worker_id.clone(),
-            port: ready_port,
-            available: true,
-        };
-
         let mut pool: Pool = match ctx.get::<Vec<u8>>("pool_state").await? {
             Some(bytes) => serde_json::from_slice(&bytes)?,
             None => Pool::default(),
         };
-        // Update worker
-        pool.worker_list.insert(0, worker.clone());
-        let worker_port = worker
-            .port
-            .ok_or(TerminalError::new(format!("Error fetching worker port")))?;
+
+        // Try to find an available worker
+        let mut reused_worker = None;
+        for w in pool.worker_list.iter_mut() {
+            if w.available && w.port.is_some() {
+                w.available = false;
+                reused_worker = Some((w.id.clone(), w.port.unwrap()));
+                break;
+            }
+        }
+
+        let (worker_id, worker_port) = match reused_worker {
+            Some((w_id, w_port)) => (w_id, w_port),
+            None => {
+                // Determine active ports to avoid TOCTOU collision
+                let active_ports: Vec<u16> = pool
+                    .worker_list
+                    .iter()
+                    .filter_map(|w| w.port)
+                    .collect();
+
+                let ready_port = get_port(&active_ports).ok_or_else(|| {
+                    TerminalError::new("No ports available".to_string())
+                })?;
+
+                ctx.run(|| async {
+                    Command::new("steel-browser")
+                        .env("PORT", ready_port.to_string())
+                        .spawn()
+                        .map(|_| ())
+                        .map_err(|e| {
+                            TerminalError::new(format!("Error starting steel-browser: {}", e)).into()
+                        })
+                })
+                .await?;
+
+                // Give it a moment to start
+                ctx.sleep(std::time::Duration::from_millis(500)).await?;
+                let w_id = ctx.rand_uuid().to_string();
+
+                let new_worker = Worker {
+                    id: w_id.clone(),
+                    port: Some(ready_port),
+                    available: false,
+                };
+                pool.worker_list.insert(0, new_worker);
+                (w_id, ready_port)
+            }
+        };
+
         let spawn_session: String = ctx
             .run(move || async move {
                 let client = Client::new();
@@ -339,6 +430,7 @@ impl WorkerPoolService for Pool {
                 Ok(body)
             })
             .await?;
+
         let parsed: CreateSessionResponse = serde_json::from_str(&spawn_session.clone())
             .map_err(|e| TerminalError::new(format!("Invalid JSON response: {}", e)))?;
 
@@ -347,10 +439,26 @@ impl WorkerPoolService for Pool {
             available: true,
             worker_id: worker_id.clone(),
             user: parsed.data.user.clone(),
-            // last_active: parsed.created_at.clone(),
+            created_at: parsed.created_at,
         };
+
         // Update Session
         pool.session_list.insert(0, session.clone());
+
+        // Update worker availabilities
+        pool.update_availabilities();
+
+        // Start periodic polling loops if they haven't started
+        if !pool.polling_started {
+            pool.polling_started = true;
+            ctx.object_client::<WorkerPoolServiceClient>(ctx.key())
+                .poll_stale_sessions()
+                .send();
+            ctx.object_client::<WorkerPoolServiceClient>(ctx.key())
+                .poll_stale_workers()
+                .send();
+        }
+
         let bytes = serde_json::to_vec(&pool)?;
         // Persist state
         ctx.set("pool_state", bytes);
@@ -412,6 +520,7 @@ impl WorkerPoolService for Pool {
 
         Ok(RestateJson(parsed))
     }
+
     async fn get_all_sessions(
         &self,
         ctx: ObjectContext<'_>,
@@ -421,42 +530,18 @@ impl WorkerPoolService for Pool {
             None => Pool::default(),
         };
 
-        let mut results: Vec<CreateSessionResponse> = Vec::new();
+        let results: Vec<CreateSessionResponse> = pool
+            .session_list
+            .iter()
+            .map(|s| CreateSessionResponse {
+                id: s.id.clone(),
+                created_at: s.created_at,
+                data: Data {
+                    user: s.user.clone(),
+                },
+            })
+            .collect();
 
-        for worker in &pool.worker_list {
-            let Some(port) = worker.port else {
-                continue;
-            };
-
-            let client = Client::new();
-            let body: String = ctx
-                .run(move || async move {
-                    let response = client
-                        .get(format!("http://localhost:{}/status", port))
-                        .send()
-                        .await
-                        .map_err(|e| {
-                            TerminalError::new(format!(
-                                "Failed to send get_all_sessions request: {}",
-                                e
-                            ))
-                        })?;
-
-                    let body = response.text().await.map_err(|e| {
-                        TerminalError::new(format!(
-                            "Failed to get_all_sessions health response body: {}",
-                            e
-                        ))
-                    })?;
-
-                    Ok(body)
-                })
-                .await?;
-            let parsed: CreateSessionResponse = serde_json::from_str(&body)
-                .map_err(|e| TerminalError::new(format!("Invalid session JSON: {}", e)))?;
-
-            results.push(parsed);
-        }
         Ok(RestateJson(results))
     }
 
@@ -470,22 +555,23 @@ impl WorkerPoolService for Pool {
             None => Pool::default(),
         };
 
-        let session = pool
+        let session_idx = pool
             .session_list
             .iter()
-            .find(|s| s.id == session_id)
+            .position(|s| s.id == session_id)
             .ok_or(TerminalError::new(format!(
                 "Error fetching session from session_list"
             )))?;
+        let session = pool.session_list.remove(session_idx);
 
-        let idx = pool
+        let worker = pool
             .worker_list
-            .iter()
-            .position(|w| w.id == session.worker_id)
-            .ok_or(TerminalError::new(
-                "Error fetching session_worker from worker_list",
-            ))?;
-        let worker = pool.worker_list.remove(idx);
+            .iter_mut()
+            .find(|w| w.id == session.worker_id)
+            .ok_or(TerminalError::new(format!(
+                "Error fetching session_worker from worker_list"
+            )))?;
+
         let worker_port = worker
             .port
             .ok_or(TerminalError::new(format!("Error fetching worker port")))?;
@@ -512,12 +598,16 @@ impl WorkerPoolService for Pool {
             })
             .await?;
 
+        // Update worker availabilities
+        pool.update_availabilities();
+
         let bytes = serde_json::to_vec(&pool)?;
         // Persist state
         ctx.set("pool_state", bytes);
         Ok(delete_session)
     }
 }
+
 #[utoipa::path(
     get,
     path = "/health/{id}",
@@ -556,11 +646,12 @@ async fn health(
 
     Ok(body)
 }
+
 #[utoipa::path(
     get,
     path = "/status/{id}",
     params(
-        ("id" = String, Path, description = "session id")  // ← Change to Path
+        ("id" = String, Path, description = "session id")
     ),
     responses(
         (status = 200, description = "Status check of worker", body = String),
@@ -592,6 +683,7 @@ async fn status(
         )
     })
 }
+
 #[utoipa::path(
     get,
     path = "/session/{id}",
@@ -622,13 +714,25 @@ pub async fn get_session(
         )
     })?;
 
-    response.text().await.map_err(|e| {
+    let status = response.status();
+    let body = response.text().await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to read get_session response: {e}"),
         )
-    })
+    })?;
+
+    if status.is_success() {
+        Ok(body)
+    } else {
+        if body.contains("Error fetching session from session_list") || body.contains("Error fetching session_worker from worker_list") {
+            Err((StatusCode::NOT_FOUND, body))
+        } else {
+            Err((status, body))
+        }
+    }
 }
+
 #[utoipa::path(
     get,
     path = "/get_all_sessions",
@@ -662,6 +766,7 @@ pub async fn get_all_sessions(
         )
     })
 }
+
 #[utoipa::path(
     post,
     path = "/session",
@@ -738,19 +843,33 @@ pub async fn delete_session(
         )
     })?;
 
-    response.text().await.map_err(|e| {
+    let status = response.status();
+    let body = response.text().await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to read delete response: {e}"),
         )
-    })
+    })?;
+
+    if status.is_success() {
+        Ok(body)
+    } else {
+        if body.contains("Error fetching session from session_list") || body.contains("Error fetching session_worker from worker_list") {
+            Err((StatusCode::NOT_FOUND, body))
+        } else {
+            Err((status, body))
+        }
+    }
 }
 
-// Affected by TOCTOU, fix for improvement
-pub fn get_port() -> Option<u16> {
+// Fixed for TOCTOU and concurrent collision prevention
+pub fn get_port(active_ports: &[u16]) -> Option<u16> {
     let min_port: u16 = 3000;
     let max_port: u16 = u16::MAX;
     for p in min_port..max_port {
+        if active_ports.contains(&p) {
+            continue;
+        }
         if TcpListener::bind(("0.0.0.0", p)).is_ok() {
             return Some(p);
         }
