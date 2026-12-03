@@ -7,13 +7,13 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashSet;
-use std::net::TcpListener;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::process::Command;
+use std::time::Duration;
 use utoipa::{OpenApi, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use utoipa_scalar::Scalar;
 use utoipa_scalar::Servable;
+
+use crate::worker::{self, WorkerProcess};
 
 #[derive(OpenApi)]
 #[openapi(paths(health, status, get_session, post_session, delete_session))]
@@ -50,7 +50,18 @@ pub struct Session {
 pub struct Worker {
     id: String,
     port: Option<u16>,
+    #[serde(default)]
+    pid: Option<u32>,
     available: bool,
+}
+
+impl Worker {
+    fn process(&self) -> Option<WorkerProcess> {
+        Some(WorkerProcess {
+            port: self.port?,
+            pid: self.pid?,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -116,15 +127,13 @@ pub trait WorkerPoolService {
 impl WorkerPoolService for Pool {
     // Helps with inducing TTL based session timeouts
     async fn poll_stale_sessions(&self, ctx: ObjectContext<'_>) -> Result<(), HandlerError> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-
         let mut pool: Pool = match ctx.get::<Vec<u8>>("pool_state").await? {
             Some(bytes) => serde_json::from_slice(&bytes)?,
             None => return Ok(()), // nothing to do
         };
+
+        // Journaled, so a replay expires the same sessions as the first run
+        let now: i64 = ctx.run(|| async { Ok(worker::unix_secs()) }).await?;
 
         let mut remaining_sessions = Vec::new();
 
@@ -226,6 +235,20 @@ impl WorkerPoolService for Pool {
                     healthy_worker_ids.insert(hc_res.worker_id);
                 }
             }
+        }
+
+        // Stop the processes of unhealthy workers instead of just forgetting them
+        for process in pool
+            .worker_list
+            .iter()
+            .filter(|w| !healthy_worker_ids.contains(&w.id))
+            .filter_map(Worker::process)
+        {
+            ctx.run(move || async move {
+                worker::stop(process).await;
+                Ok(())
+            })
+            .await?;
         }
 
         // Retain only healthy workers
@@ -376,39 +399,30 @@ impl WorkerPoolService for Pool {
         let (worker_id, worker_port) = match reused_worker {
             Some((w_id, w_port)) => (w_id, w_port),
             None => {
-                // Determine active ports to avoid TOCTOU collision
-                let active_ports: Vec<u16> = pool
-                    .worker_list
-                    .iter()
-                    .filter_map(|w| w.port)
-                    .collect();
+                // Port choice, spawn and readiness wait are one journaled step
+                let RestateJson(process) = ctx
+                    .run(|| async {
+                        worker::start(&Client::new())
+                            .await
+                            .map(RestateJson)
+                            .map_err(|e| TerminalError::new(e).into())
+                    })
+                    .await?;
 
-                let ready_port = get_port(&active_ports).ok_or_else(|| {
-                    TerminalError::new("No ports available".to_string())
-                })?;
-
-                ctx.run(|| async {
-                    Command::new("steel-browser")
-                        .env("PORT", ready_port.to_string())
-                        .spawn()
-                        .map(|_| ())
-                        .map_err(|e| {
-                            TerminalError::new(format!("Error starting steel-browser: {}", e)).into()
-                        })
-                })
-                .await?;
-
-                // Give it a moment to start
-                ctx.sleep(std::time::Duration::from_millis(500)).await?;
                 let w_id = ctx.rand_uuid().to_string();
-
-                let new_worker = Worker {
-                    id: w_id.clone(),
-                    port: Some(ready_port),
-                    available: false,
-                };
-                pool.worker_list.insert(0, new_worker);
-                (w_id, ready_port)
+                pool.worker_list.insert(
+                    0,
+                    Worker {
+                        id: w_id.clone(),
+                        port: Some(process.port),
+                        pid: Some(process.pid),
+                        available: false,
+                    },
+                );
+                // Record the worker before using it, so a failed session
+                // creation below cannot leave an untracked process behind
+                ctx.set("pool_state", serde_json::to_vec(&pool)?);
+                (w_id, process.port)
             }
         };
 
@@ -860,19 +874,4 @@ pub async fn delete_session(
             Err((status, body))
         }
     }
-}
-
-// Fixed for TOCTOU and concurrent collision prevention
-pub fn get_port(active_ports: &[u16]) -> Option<u16> {
-    let min_port: u16 = 3000;
-    let max_port: u16 = u16::MAX;
-    for p in min_port..max_port {
-        if active_ports.contains(&p) {
-            continue;
-        }
-        if TcpListener::bind(("0.0.0.0", p)).is_ok() {
-            return Some(p);
-        }
-    }
-    None
 }

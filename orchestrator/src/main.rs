@@ -1,4 +1,5 @@
 pub mod api;
+pub mod worker;
 
 use api::WorkerPoolService;
 use restate_sdk::prelude::*;
